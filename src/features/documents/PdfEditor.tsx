@@ -17,6 +17,8 @@ import {
   Trash2,
   Type,
   Undo2,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { cn, uid } from "@/lib/cn";
@@ -118,6 +120,7 @@ type TextBoxItemProps = {
   box: TextBox;
   selected: boolean;
   editing: boolean;
+  panning: boolean;
   onSelect: () => void;
   onBeginEdit: () => void;
   onEndEdit: () => void;
@@ -132,6 +135,7 @@ function TextBoxItem({
   box,
   selected,
   editing,
+  panning,
   onSelect,
   onBeginEdit,
   onEndEdit,
@@ -165,7 +169,7 @@ function TextBoxItem({
       )}
       style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
       onPointerDown={(e) => {
-        if (editing) return;
+        if (panning || editing) return;
         onSelect();
         beginPointerDrag(e, onMove);
       }}
@@ -249,6 +253,7 @@ function TextBoxItem({
             className="absolute -bottom-2 -right-2 size-4 cursor-nwse-resize rounded-sm border border-accent-foreground bg-accent shadow"
             onPointerDown={(e) => {
               e.stopPropagation();
+              if (panning) return;
               beginPointerDrag(e, onResize);
             }}
           />
@@ -263,6 +268,7 @@ function TextBoxItem({
 type SignatureItemProps = {
   stamp: SignatureStamp;
   selected: boolean;
+  panning: boolean;
   onSelect: () => void;
   onMove: (dx: number, dy: number) => void;
   onResize: (dw: number, dh: number, shiftKey: boolean) => void;
@@ -272,6 +278,7 @@ type SignatureItemProps = {
 function SignatureItem({
   stamp,
   selected,
+  panning,
   onSelect,
   onMove,
   onResize,
@@ -286,6 +293,7 @@ function SignatureItem({
       style={{ left: stamp.x, top: stamp.y, width: stamp.w, height: stamp.h }}
       onPointerDown={(e) => {
         e.stopPropagation();
+        if (panning) return;
         onSelect();
         beginPointerDrag(e, onMove);
       }}
@@ -334,6 +342,7 @@ function SignatureItem({
             title="Shift + drag to keep the aspect ratio"
             onPointerDown={(e) => {
               e.stopPropagation();
+              if (panning) return;
               beginPointerDrag(e, onResize);
             }}
           />
@@ -367,14 +376,26 @@ export function PdfEditor() {
   const [sigOpen, setSigOpen] = useState(false);
   const [revertArmed, setRevertArmed] = useState(false);
   const [railSide, setRailSide] = useState<RailSide>(loadRailSide);
+  const [spaceDown, setSpaceDown] = useState(false);
+
+  const panRef = useRef({
+    active: false,
+    startX: 0,
+    startY: 0,
+    startLeft: 0,
+    startTop: 0,
+  });
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   const destroyRef = useRef<(() => Promise<void>) | null>(null);
   const bytesRef = useRef<Uint8Array>(new Uint8Array());
 
-  /* page css width, fitted to the desk so the whole sheet fits on screen */
+  /* page css width, fitted to the desk so the whole sheet fits on screen,
+   * then scaled by the user's zoom (100% = fit). */
   const deskRef = useRef<HTMLDivElement>(null);
+  const [fitBase, setFitBase] = useState(TARGET_W);
+  const [zoom, setZoom] = useState(100);
   const [maxCssW, setMaxCssW] = useState(TARGET_W);
   const prevCssWRef = useRef(TARGET_W);
 
@@ -447,7 +468,7 @@ export function PdfEditor() {
       const fitW = desk.clientWidth - 48; // px-6 (left + right)
       const fitH = desk.clientHeight - 112; // py-14 (top + bottom)
       const next = Math.max(360, Math.min(fitW, fitH / aspect, 1600));
-      setMaxCssW((prev) => (prev === next ? prev : next));
+      setFitBase((prev) => (prev === next ? prev : next));
     };
     const ro = new ResizeObserver(() => {
       cancelAnimationFrame(raf);
@@ -460,6 +481,12 @@ export function PdfEditor() {
       cancelAnimationFrame(raf);
     };
   }, [pdf]);
+
+  /* apply the user's zoom on top of the fitted base width */
+  useEffect(() => {
+    const next = clamp(Math.round(fitBase * (zoom / 100)), 240, 3200);
+    setMaxCssW((prev) => (prev === next ? prev : next));
+  }, [fitBase, zoom]);
 
   /* when the fitted width changes, recompute page sizes and rescale any
    * in-flight items (css-px coordinates) proportionally so they stay put. */
@@ -529,28 +556,54 @@ export function PdfEditor() {
     return () => clearTimeout(t);
   }, [revertArmed]);
 
-  /* keyboard: Delete removes the selection, Escape clears it */
+  /* keyboard: space holds pan mode, Delete removes the selection, Escape
+   * clears it (and exits pan mode) */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = document.activeElement as HTMLElement | null;
       if (el?.isContentEditable) return;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (!e.repeat) setSpaceDown(true);
+        return;
+      }
       if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
         e.preventDefault();
         removeItem(selectedId);
       } else if (e.key === "Escape") {
         setEditingId(null);
         setSelectedId(null);
+        setSpaceDown(false);
       } else if (e.key === "ArrowLeft" && !editingId) {
         e.preventDefault();
         go(-1);
       } else if (e.key === "ArrowRight" && !editingId) {
         e.preventDefault();
         go(1);
+      } else if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setZoom((z) => Math.min(400, z + 10));
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "-") {
+        e.preventDefault();
+        setZoom((z) => Math.max(25, z - 10));
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "0") {
+        e.preventDefault();
+        setZoom(100);
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpaceDown(false);
+    };
+    const onBlur = () => setSpaceDown(false);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
   });
 
   /* ------------------------- item mutations ------------------------- */
@@ -657,11 +710,41 @@ export function PdfEditor() {
 
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (e.target !== canvasRef.current || !meta) return;
+    if (spaceDown) return;
     const rect = canvasRef.current!.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     if (mode === "text") addTextBox(x, y);
     else if (mode === "signature") addSignatureStamp(x, y);
+  };
+
+  /* pan the desk by dragging while space is held */
+  const handleDeskPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!spaceDown) return;
+    const desk = e.currentTarget;
+    desk.setPointerCapture(e.pointerId);
+    panRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLeft: desk.scrollLeft,
+      startTop: desk.scrollTop,
+    };
+    e.preventDefault();
+  };
+
+  const handleDeskPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const pan = panRef.current;
+    if (!pan.active) return;
+    const desk = e.currentTarget;
+    desk.scrollLeft = pan.startLeft - (e.clientX - pan.startX);
+    desk.scrollTop = pan.startTop - (e.clientY - pan.startY);
+  };
+
+  const handleDeskPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!panRef.current.active) return;
+    panRef.current.active = false;
+    e.currentTarget.releasePointerCapture(e.pointerId);
   };
 
   /* ------------------------- save / revert ------------------------- */
@@ -877,6 +960,35 @@ export function PdfEditor() {
             </button>
           </div>
 
+          <div className="flex items-center overflow-hidden rounded-md border border-border">
+            <button
+              type="button"
+              className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
+              onClick={() => setZoom((z) => Math.max(25, z - 10))}
+              aria-label="Zoom out"
+              title="Zoom out (⌘/Ctrl −)"
+            >
+              <ZoomOut className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              className="w-11 py-1 text-center font-mono text-xs text-muted-foreground transition hover:text-foreground"
+              onClick={() => setZoom(100)}
+              title="Reset zoom (⌘/Ctrl 0)"
+            >
+              {zoom === 100 ? "Fit" : `${zoom}%`}
+            </button>
+            <button
+              type="button"
+              className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
+              onClick={() => setZoom((z) => Math.min(400, z + 10))}
+              aria-label="Zoom in"
+              title="Zoom in (⌘/Ctrl =)"
+            >
+              <ZoomIn className="size-3.5" />
+            </button>
+          </div>
+
           {mode === "text" && (
             <div className="flex items-center">
               <button
@@ -933,7 +1045,13 @@ export function PdfEditor() {
         )}
         <div
           ref={deskRef}
-          className="desk-dots relative min-w-0 flex-1 overflow-auto px-6 py-14"
+          className={cn(
+            "desk-dots relative min-w-0 flex-1 overflow-auto px-6 py-14",
+            spaceDown && "cursor-grab active:cursor-grabbing",
+          )}
+          onPointerDown={handleDeskPointerDown}
+          onPointerMove={handleDeskPointerMove}
+          onPointerUp={handleDeskPointerUp}
         >
           <div className="mx-auto w-fit">
             <div className="relative" style={{ width: meta?.cssW }}>
@@ -944,7 +1062,11 @@ export function PdfEditor() {
                 className={cn(
                   "block transition-opacity duration-200",
                   pageReady ? "opacity-100" : "opacity-0",
-                  mode === "signature" ? "cursor-crosshair" : "cursor-copy",
+                  spaceDown
+                    ? "cursor-grab"
+                    : mode === "signature"
+                      ? "cursor-crosshair"
+                      : "cursor-copy",
                 )}
                 style={{ boxShadow: "0 30px 80px -30px rgba(0,0,0,0.85)" }}
               />
@@ -956,6 +1078,7 @@ export function PdfEditor() {
                       box={box}
                       selected={selectedId === box.id}
                       editing={editingId === box.id}
+                      panning={spaceDown}
                       onSelect={() => {
                         setSelectedId(box.id);
                         setEditingId(null);
@@ -999,6 +1122,7 @@ export function PdfEditor() {
                       key={stamp.id}
                       stamp={stamp}
                       selected={selectedId === stamp.id}
+                      panning={spaceDown}
                       onSelect={() => {
                         setSelectedId(stamp.id);
                         setEditingId(null);
