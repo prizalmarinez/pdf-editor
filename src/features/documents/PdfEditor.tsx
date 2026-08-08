@@ -20,21 +20,30 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { PDFDocumentProxy } from "pdfjs-dist";
 import { cn, uid } from "@/lib/cn";
 import { getDoc, putDoc, type DocRecord } from "@/lib/docStore";
 import {
   bakePdf,
   blobToBytes,
   emptyPageItems,
-  getPageMetas,
-  openPdf,
   renderPage,
-  type PageItems,
   type PageMeta,
   type SignatureStamp,
   type TextBox,
 } from "@/lib/pdfEditing";
+import {
+  addStamp,
+  addText,
+  changeFontSize,
+  commitText,
+  moveItem,
+  removeItem as removePageItem,
+  rescaleItems,
+  resizeStamp,
+  resizeText,
+  type PageItemsState,
+} from "@/lib/pageItemStore";
+import { openEditSession, type EditSession } from "@/lib/editSession";
 import { Button } from "@/components/ui/button";
 import { safeFileName } from "@/lib/format";
 import {
@@ -379,10 +388,10 @@ export function PdfEditor() {
 
   const [doc, setDoc] = useState<DocRecord | null>(null);
   const [loading, setLoading] = useState(true);
-  const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
+  const [session, setSession] = useState<EditSession | null>(null);
   const [metas, setMetas] = useState<PageMeta[]>([]);
   const [pageIndex, setPageIndex] = useState(0);
-  const [itemsByPage, setItemsByPage] = useState<Record<number, PageItems>>({});
+  const [itemsByPage, setItemsByPage] = useState<PageItemsState>({});
   const [mode, setMode] = useState<"text" | "signature">("text");
   const [fontSize, setFontSize] = useState(10);
   const [stamps, setStamps] = useState<StampRecord[]>([]);
@@ -398,6 +407,10 @@ export function PdfEditor() {
   const [revertArmed, setRevertArmed] = useState(false);
   const [railSide, setRailSide] = useState<RailSide>(loadRailSide);
   const [spaceDown, setSpaceDown] = useState(false);
+  const pdf = session?.pdf ?? null;
+  const sessionRef = useRef<EditSession | null>(null);
+  const renderChainRef = useRef<Promise<void>>(Promise.resolve());
+  const mountedRef = useRef(true);
 
   const panRef = useRef({
     active: false,
@@ -408,9 +421,6 @@ export function PdfEditor() {
   });
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const pdfRef = useRef<PDFDocumentProxy | null>(null);
-  const destroyRef = useRef<(() => Promise<void>) | null>(null);
-  const bytesRef = useRef<Uint8Array>(new Uint8Array());
 
   /* page css width, fitted to the desk so the whole sheet fits on screen,
    * then scaled by the user's zoom (100% = fit). */
@@ -437,17 +447,19 @@ export function PdfEditor() {
       try {
         const base = record.edited ?? record.original;
         const bytes = await blobToBytes(base);
-        const opened = await openPdf(bytes);
-        const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
+        const opened = await openEditSession(bytes);
         if (cancelled) {
           void opened.destroy();
           return;
         }
-        bytesRef.current = bytes;
-        pdfRef.current = opened.pdf;
-        destroyRef.current = opened.destroy;
+        const pageMetas = await opened.metasAt(prevCssWRef.current);
+        if (cancelled) {
+          void opened.destroy();
+          return;
+        }
+        sessionRef.current = opened;
+        setSession(opened);
         setDoc(record);
-        setPdf(opened.pdf);
         setMetas(pageMetas);
         setPageIndex(0);
         setItemsByPage({});
@@ -469,9 +481,15 @@ export function PdfEditor() {
   /* destroy the pdf.js document on unmount */
   useEffect(() => {
     return () => {
-      void destroyRef.current?.();
-      destroyRef.current = null;
-      pdfRef.current = null;
+      void sessionRef.current?.destroy();
+      sessionRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
   }, []);
 
@@ -541,51 +559,36 @@ export function PdfEditor() {
   /* when the fitted width changes, recompute page sizes and rescale any
    * in-flight items (css-px coordinates) proportionally so they stay put. */
   useEffect(() => {
-    if (!pdf || maxCssW === prevCssWRef.current) return;
+    if (!pdf || !session || maxCssW === prevCssWRef.current) return;
     const factor = maxCssW / prevCssWRef.current;
     prevCssWRef.current = maxCssW;
-    setItemsByPage((prev) => {
-      const next: Record<number, PageItems> = {};
-      for (const [idx, page] of Object.entries(prev)) {
-        next[Number(idx)] = {
-          texts: page.texts.map((t) => ({
-            ...t,
-            x: t.x * factor,
-            y: t.y * factor,
-            w: t.w * factor,
-            h: t.h * factor,
-            fontSize: t.fontSize * factor,
-          })),
-          sigs: page.sigs.map((s) => ({
-            ...s,
-            x: s.x * factor,
-            y: s.y * factor,
-            w: s.w * factor,
-            h: s.h * factor,
-          })),
-        };
-      }
-      return next;
-    });
-    getPageMetas(pdf, maxCssW).then(setMetas);
-  }, [pdf, maxCssW]);
+    setItemsByPage((prev) => rescaleItems(prev, factor));
+    void session.metasAt(maxCssW).then(setMetas);
+  }, [pdf, session, maxCssW]);
 
-  /* render the current page */
+  /* render the current page. Renders are serialized on the shared canvas —
+   * pdf.js rejects overlapping render() calls on the same canvas, which the
+   * fit/zoom resizing trips over on load. Each new request chains after the
+   * previous one; superseded requests are skipped entirely. */
   useEffect(() => {
     if (!pdf || !canvasRef.current) return;
-    let cancelled = false;
+    const canvas = canvasRef.current;
+    const req = { pdf, pageIndex, maxCssW };
     setPageReady(false);
-    (async () => {
+    const link = renderChainRef.current.then(async () => {
+      if (!mountedRef.current || renderChainRef.current !== link) return;
       try {
-        await renderPage(pdf, pageIndex, canvasRef.current!, maxCssW);
-        if (!cancelled) setPageReady(true);
+        await renderPage(req.pdf, req.pageIndex, canvas, req.maxCssW);
+        if (mountedRef.current && renderChainRef.current === link) {
+          setPageReady(true);
+        }
       } catch {
-        if (!cancelled) toast.error("Could not render this page");
+        if (mountedRef.current && renderChainRef.current === link) {
+          toast.error("Could not render this page");
+        }
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    });
+    renderChainRef.current = link;
   }, [pdf, pageIndex, maxCssW]);
 
   /* warn before closing the tab with unsaved edits */
@@ -658,104 +661,40 @@ export function PdfEditor() {
 
   /* ------------------------- item mutations ------------------------- */
 
-  const patchTextBox = (id: string, patch: (t: TextBox) => TextBox) => {
-    setItemsByPage((prev) => {
-      const page = prev[pageIndex] ?? emptyPageItems();
-      const box = page.texts.find((t) => t.id === id);
-      if (!box) return prev;
-      return {
-        ...prev,
-        [pageIndex]: {
-          ...page,
-          texts: page.texts.map((t) => (t.id === id ? patch(t) : t)),
-        },
-      };
-    });
-    setDirty(true);
-  };
-
-  const patchStamp = (
-    id: string,
-    patch: (s: SignatureStamp) => SignatureStamp,
-  ) => {
-    setItemsByPage((prev) => {
-      const page = prev[pageIndex] ?? emptyPageItems();
-      const stamp = page.sigs.find((s) => s.id === id);
-      if (!stamp) return prev;
-      return {
-        ...prev,
-        [pageIndex]: {
-          ...page,
-          sigs: page.sigs.map((s) => (s.id === id ? patch(s) : s)),
-        },
-      };
-    });
+  const mutateItems = (fn: (items: PageItemsState) => PageItemsState) => {
+    setItemsByPage(fn);
     setDirty(true);
   };
 
   const removeItem = (id: string) => {
-    setItemsByPage((prev) => {
-      const page = prev[pageIndex] ?? emptyPageItems();
-      const texts = page.texts.filter((t) => t.id !== id);
-      const sigs = page.sigs.filter((s) => s.id !== id);
-      if (
-        texts.length === page.texts.length &&
-        sigs.length === page.sigs.length
-      )
-        return prev;
-      return { ...prev, [pageIndex]: { texts, sigs } };
-    });
+    mutateItems((items) => removePageItem(items, pageIndex, id));
     setSelectedId(null);
     setEditingId(null);
-    setDirty(true);
   };
 
   const addTextBox = (x: number, y: number) => {
     if (!meta) return;
-    const w = Math.min(280, meta.cssW * 0.55);
-    const h = Math.max(44, Math.round(fontSize * 1.9));
-    const box: TextBox = {
-      id: uid("txt"),
-      x: clamp(x - w / 2, 0, meta.cssW - w),
-      y: clamp(y - h / 2, 0, meta.cssH - h),
-      w,
-      h,
-      text: "",
-      fontSize,
-    };
-    setItemsByPage((prev) => {
-      const page = prev[pageIndex] ?? emptyPageItems();
-      return {
-        ...prev,
-        [pageIndex]: { ...page, texts: [...page.texts, box] },
-      };
-    });
-    setSelectedId(box.id);
-    setEditingId(box.id);
-    setDirty(true);
+    const id = uid("txt");
+    mutateItems((items) =>
+      addText(items, pageIndex, meta, { id, x, y, fontSize }),
+    );
+    setSelectedId(id);
+    setEditingId(id);
   };
 
   const addSignatureStamp = (x: number, y: number) => {
     if (!meta || !activeStamp) return;
-    const w = Math.min(320, meta.cssW * 0.42);
-    const h = Math.round(w / activeStamp.aspect);
-    const stamp: SignatureStamp = {
-      id: uid("sig"),
-      x: clamp(x - w / 2, 0, meta.cssW - w),
-      y: clamp(y - h / 2, 0, meta.cssH - h),
-      w,
-      h,
-      dataUrl: activeStamp.dataUrl,
-    };
-    setItemsByPage((prev) => {
-      const page = prev[pageIndex] ?? emptyPageItems();
-      return {
-        ...prev,
-        [pageIndex]: { ...page, sigs: [...page.sigs, stamp] },
-      };
-    });
-    setSelectedId(stamp.id);
-    setDirty(true);
+    const id = uid("sig");
+    mutateItems((items) =>
+      addStamp(items, pageIndex, meta, {
+        id,
+        x,
+        y,
+        dataUrl: activeStamp.dataUrl,
+        aspect: activeStamp.aspect,
+      }),
+    );
+    setSelectedId(id);
   };
 
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -800,26 +739,21 @@ export function PdfEditor() {
   /* ------------------------- save / revert ------------------------- */
 
   const handleSave = async () => {
-    if (!doc || !pdf) return;
+    if (!doc || !session) return;
     setSaving(true);
     try {
-      const out = await bakePdf(bytesRef.current, metas, itemsByPage);
-      // Reload the pdf.js document from the baked bytes so the edits stay
-      // visible on the canvas (it renders from the pdf.js doc, not the
-      // overlay, once the overlay is cleared).
-      const opened = await openPdf(out);
-      const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
+      const out = await bakePdf(session.bytes, metas, itemsByPage);
+      const opened = await openEditSession(out);
+      const pageMetas = await opened.metasAt(prevCssWRef.current);
       const edited = new Blob([new Uint8Array(out)], {
         type: "application/pdf",
       });
       const updated = { ...doc, edited, updatedAt: Date.now() };
       await putDoc(updated);
-      void destroyRef.current?.();
-      bytesRef.current = out;
-      pdfRef.current = opened.pdf;
-      destroyRef.current = opened.destroy;
+      void session.destroy();
+      sessionRef.current = opened;
+      setSession(opened);
       setDoc(updated);
-      setPdf(opened.pdf);
       setMetas(pageMetas);
       setItemsByPage({});
       setSelectedId(null);
@@ -834,19 +768,17 @@ export function PdfEditor() {
   };
 
   const handleRevert = async () => {
-    if (!doc) return;
+    if (!doc || !session) return;
     try {
       const originalBytes = await blobToBytes(doc.original);
-      const opened = await openPdf(originalBytes);
-      const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
-      void destroyRef.current?.();
-      bytesRef.current = originalBytes;
-      pdfRef.current = opened.pdf;
-      destroyRef.current = opened.destroy;
+      const opened = await openEditSession(originalBytes);
+      const pageMetas = await opened.metasAt(prevCssWRef.current);
       const updated = { ...doc, edited: null, updatedAt: Date.now() };
       await putDoc(updated);
+      void session.destroy();
+      sessionRef.current = opened;
+      setSession(opened);
       setDoc(updated);
-      setPdf(opened.pdf);
       setMetas(pageMetas);
       setItemsByPage({});
       setPageIndex(0);
@@ -862,10 +794,10 @@ export function PdfEditor() {
   const handleDownload = async () => {
     if (!doc) return;
     const name = `${safeFileName(doc.title)}.pdf`;
-    if (dirty && pdf) {
+    if (dirty && session) {
       setDownloading(true);
       try {
-        const out = await bakePdf(bytesRef.current, metas, itemsByPage);
+        const out = await bakePdf(session.bytes, metas, itemsByPage);
         downloadBlob(
           new Blob([new Uint8Array(out)], { type: "application/pdf" }),
           name,
@@ -1228,30 +1160,24 @@ export function PdfEditor() {
                       }}
                       onEndEdit={() => setEditingId(null)}
                       onCommitText={(text) =>
-                        patchTextBox(box.id, (t) => ({
-                          ...t,
-                          text: text.replace(/\n/g, " "),
-                        }))
+                        mutateItems((items) =>
+                          commitText(items, pageIndex, box.id, text),
+                        )
                       }
                       onMove={(dx, dy) =>
-                        patchTextBox(box.id, (t) => ({
-                          ...t,
-                          x: clamp(t.x + dx, 0, meta.cssW - t.w),
-                          y: clamp(t.y + dy, 0, meta.cssH - t.h),
-                        }))
+                        mutateItems((items) =>
+                          moveItem(items, pageIndex, meta, box.id, dx, dy),
+                        )
                       }
                       onResize={(dw, dh) =>
-                        patchTextBox(box.id, (t) => ({
-                          ...t,
-                          w: clamp(t.w + dw, 60, meta.cssW - t.x),
-                          h: clamp(t.h + dh, 28, meta.cssH - t.y),
-                        }))
+                        mutateItems((items) =>
+                          resizeText(items, pageIndex, meta, box.id, dw, dh),
+                        )
                       }
                       onChangeFontSize={(delta) =>
-                        patchTextBox(box.id, (t) => ({
-                          ...t,
-                          fontSize: clamp(t.fontSize + delta, 10, 96),
-                        }))
+                        mutateItems((items) =>
+                          changeFontSize(items, pageIndex, box.id, delta),
+                        )
                       }
                       onDelete={() => removeItem(box.id)}
                     />
@@ -1267,30 +1193,22 @@ export function PdfEditor() {
                         setEditingId(null);
                       }}
                       onMove={(dx, dy) =>
-                        patchStamp(stamp.id, (s) => ({
-                          ...s,
-                          x: clamp(s.x + dx, 0, meta.cssW - s.w),
-                          y: clamp(s.y + dy, 0, meta.cssH - s.h),
-                        }))
+                        mutateItems((items) =>
+                          moveItem(items, pageIndex, meta, stamp.id, dx, dy),
+                        )
                       }
                       onResize={(dw, dh, shiftKey) =>
-                        patchStamp(stamp.id, (s) => {
-                          if (shiftKey) {
-                            const aspect = s.w / s.h;
-                            const w = clamp(s.w + dw, 40, meta.cssW - s.x);
-                            const h = clamp(w / aspect, 20, meta.cssH - s.y);
-                            return {
-                              ...s,
-                              w: clamp(h * aspect, 40, meta.cssW - s.x),
-                              h,
-                            };
-                          }
-                          return {
-                            ...s,
-                            w: clamp(s.w + dw, 40, meta.cssW - s.x),
-                            h: clamp(s.h + dh, 20, meta.cssH - s.y),
-                          };
-                        })
+                        mutateItems((items) =>
+                          resizeStamp(
+                            items,
+                            pageIndex,
+                            meta,
+                            stamp.id,
+                            dw,
+                            dh,
+                            shiftKey,
+                          ),
+                        )
                       }
                       onDelete={() => removeItem(stamp.id)}
                     />
