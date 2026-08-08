@@ -358,6 +358,11 @@ export function PdfEditor() {
   const destroyRef = useRef<(() => Promise<void>) | null>(null);
   const bytesRef = useRef<Uint8Array>(new Uint8Array());
 
+  /* page css width, fitted to the desk so the whole sheet fits on screen */
+  const deskRef = useRef<HTMLDivElement>(null);
+  const [maxCssW, setMaxCssW] = useState(TARGET_W);
+  const prevCssWRef = useRef(TARGET_W);
+
   const meta = metas[pageIndex];
   const items = itemsByPage[pageIndex] ?? emptyPageItems();
 
@@ -376,7 +381,7 @@ export function PdfEditor() {
         const base = record.edited ?? record.original;
         const bytes = await blobToBytes(base);
         const opened = await openPdf(bytes);
-        const pageMetas = await getPageMetas(opened.pdf, TARGET_W);
+        const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
         if (cancelled) {
           void opened.destroy();
           return;
@@ -413,6 +418,66 @@ export function PdfEditor() {
     };
   }, []);
 
+  /* fit the page to the desk: pick the width that keeps the whole sheet
+   * visible (honoring both available width and height), then keep it in sync
+   * with the desk's size (window resizes, rail side toggles, etc). */
+  useEffect(() => {
+    const desk = deskRef.current;
+    if (!desk || !pdf) return;
+    let raf = 0;
+    const update = async () => {
+      if (desk.clientWidth === 0 || desk.clientHeight === 0) return;
+      const base = await (await pdf.getPage(1)).getViewport({ scale: 1 });
+      const aspect = base.height / base.width;
+      const fitW = desk.clientWidth - 48; // px-6 (left + right)
+      const fitH = desk.clientHeight - 112; // py-14 (top + bottom)
+      const next = Math.max(360, Math.min(fitW, fitH / aspect, 1600));
+      setMaxCssW((prev) => (prev === next ? prev : next));
+    };
+    const ro = new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => void update());
+    });
+    ro.observe(desk);
+    void update();
+    return () => {
+      ro.disconnect();
+      cancelAnimationFrame(raf);
+    };
+  }, [pdf]);
+
+  /* when the fitted width changes, recompute page sizes and rescale any
+   * in-flight items (css-px coordinates) proportionally so they stay put. */
+  useEffect(() => {
+    if (!pdf || maxCssW === prevCssWRef.current) return;
+    const factor = maxCssW / prevCssWRef.current;
+    prevCssWRef.current = maxCssW;
+    setItemsByPage((prev) => {
+      const next: Record<number, PageItems> = {};
+      for (const [idx, page] of Object.entries(prev)) {
+        next[Number(idx)] = {
+          texts: page.texts.map((t) => ({
+            ...t,
+            x: t.x * factor,
+            y: t.y * factor,
+            w: t.w * factor,
+            h: t.h * factor,
+            fontSize: t.fontSize * factor,
+          })),
+          sigs: page.sigs.map((s) => ({
+            ...s,
+            x: s.x * factor,
+            y: s.y * factor,
+            w: s.w * factor,
+            h: s.h * factor,
+          })),
+        };
+      }
+      return next;
+    });
+    getPageMetas(pdf, maxCssW).then(setMetas);
+  }, [pdf, maxCssW]);
+
   /* render the current page */
   useEffect(() => {
     if (!pdf || !canvasRef.current) return;
@@ -420,7 +485,7 @@ export function PdfEditor() {
     setPageReady(false);
     (async () => {
       try {
-        await renderPage(pdf, pageIndex, canvasRef.current!, TARGET_W);
+        await renderPage(pdf, pageIndex, canvasRef.current!, maxCssW);
         if (!cancelled) setPageReady(true);
       } catch {
         if (!cancelled) toast.error("Could not render this page");
@@ -429,7 +494,7 @@ export function PdfEditor() {
     return () => {
       cancelled = true;
     };
-  }, [pdf, pageIndex]);
+  }, [pdf, pageIndex, maxCssW]);
 
   /* warn before closing the tab with unsaved edits */
   useEffect(() => {
@@ -595,7 +660,7 @@ export function PdfEditor() {
       // visible on the canvas (it renders from the pdf.js doc, not the
       // overlay, once the overlay is cleared).
       const opened = await openPdf(out);
-      const pageMetas = await getPageMetas(opened.pdf, TARGET_W);
+      const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
       const edited = new Blob([new Uint8Array(out)], {
         type: "application/pdf",
       });
@@ -625,7 +690,7 @@ export function PdfEditor() {
     try {
       const originalBytes = await blobToBytes(doc.original);
       const opened = await openPdf(originalBytes);
-      const pageMetas = await getPageMetas(opened.pdf, TARGET_W);
+      const pageMetas = await getPageMetas(opened.pdf, prevCssWRef.current);
       void destroyRef.current?.();
       bytesRef.current = originalBytes;
       pdfRef.current = opened.pdf;
@@ -697,7 +762,7 @@ export function PdfEditor() {
 
   if (loading) {
     return (
-      <div className="desk-dots flex min-h-[70vh] items-center justify-center">
+      <div className="desk-dots flex h-full items-center justify-center">
         <div className="flex flex-col items-center gap-3">
           <div className="size-8 animate-spin rounded-full border-2 border-border border-t-accent" />
           <p className="font-mono text-[11px] uppercase tracking-[0.3em] text-muted-foreground">
@@ -711,7 +776,7 @@ export function PdfEditor() {
   if (!doc) return null;
 
   return (
-    <div className="flex h-full min-h-[80dvh] flex-col">
+    <div className="flex h-full flex-col">
       {/* tool rack */}
       <div className="border-b border-border/70 bg-background/85 backdrop-blur">
         <div className="mx-auto flex w-full max-w-5xl items-center gap-2 px-4 py-2 md:px-8">
@@ -840,7 +905,7 @@ export function PdfEditor() {
       </div>
 
       {/* drafting desk + page rail */}
-      <div className="flex min-h-[55vh] flex-1">
+      <div className="flex min-h-0 flex-1">
         {railSide === "left" && (
           <PageSpine
             side="left"
@@ -851,7 +916,10 @@ export function PdfEditor() {
             onPageChange={setPageIndex}
           />
         )}
-        <div className="desk-dots relative min-w-0 flex-1 overflow-auto px-6 py-14">
+        <div
+          ref={deskRef}
+          className="desk-dots relative min-w-0 flex-1 overflow-auto px-6 py-14"
+        >
           <div className="mx-auto w-fit">
             <div className="relative" style={{ width: meta?.cssW }}>
               <CropMarks />
@@ -952,10 +1020,6 @@ export function PdfEditor() {
                 </div>
               )}
             </div>
-            <p className="mt-12 text-center font-mono text-[10px] uppercase tracking-[0.3em] text-muted-foreground/60">
-              {String(pageIndex + 1).padStart(2, "0")} /{" "}
-              {String(metas.length).padStart(2, "0")} — sheet
-            </p>
           </div>
         </div>
         {railSide === "right" && (
@@ -969,16 +1033,6 @@ export function PdfEditor() {
           />
         )}
       </div>
-
-      {/* hint strip */}
-      <footer className="border-t border-border/70 bg-background/85 px-4 py-2.5">
-        <p className="mx-auto max-w-5xl text-center font-mono text-[10px] uppercase tracking-[0.22em] text-muted-foreground/70">
-          {mode === "text"
-            ? "click the page to place text · drag to move · double-click to edit · ⌫ to delete"
-            : "click the page to stamp your signature · drag to move · ⇧ + drag corner to keep ratio · ⌫ to delete"}{" "}
-          · ← / → flips pages
-        </p>
-      </footer>
 
       <SignatureDialog
         open={sigOpen}
