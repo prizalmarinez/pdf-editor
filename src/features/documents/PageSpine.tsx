@@ -208,7 +208,7 @@ export function PageSpine({
     <aside
       aria-label="Page navigation rail"
       className={cn(
-        "animate-fade-up relative z-10 flex w-32 shrink-0 select-none flex-col items-center bg-surface/70 backdrop-blur-sm",
+        "animate-fade-up relative z-10 flex h-full w-32 shrink-0 select-none flex-col items-center bg-surface/70 backdrop-blur-sm",
         side === "left" ? "border-r border-border/70" : "border-l border-border/70",
       )}
     >
