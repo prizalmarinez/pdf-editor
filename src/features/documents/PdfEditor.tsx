@@ -37,7 +37,16 @@ import {
 } from "@/lib/pdfEditing";
 import { Button } from "@/components/ui/button";
 import { safeFileName } from "@/lib/format";
+import {
+  deleteStamp,
+  isPngFile,
+  listStamps,
+  putStamp,
+  readImageFile,
+  type StampRecord,
+} from "@/lib/stampStore";
 import { SignatureDialog, type Signature } from "./SignatureDialog";
+import { StampPicker } from "./StampPicker";
 import {
   loadRailSide,
   PageSpine,
@@ -46,6 +55,16 @@ import {
 } from "./PageSpine";
 
 const TARGET_W = 720;
+
+const ACTIVE_STAMP_KEY = "pdf-editor:active-stamp";
+
+function loadActiveStampId(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_STAMP_KEY);
+  } catch {
+    return null;
+  }
+}
 
 const clamp = (v: number, min: number, max: number) =>
   Math.min(Math.max(v, min), Math.max(min, max));
@@ -366,7 +385,9 @@ export function PdfEditor() {
   const [itemsByPage, setItemsByPage] = useState<Record<number, PageItems>>({});
   const [mode, setMode] = useState<"text" | "signature">("text");
   const [fontSize, setFontSize] = useState(10);
-  const [signature, setSignature] = useState<Signature | null>(null);
+  const [stamps, setStamps] = useState<StampRecord[]>([]);
+  const [activeStampId, setActiveStampId] = useState<string | null>(null);
+  const activeStamp = stamps.find((s) => s.id === activeStampId) ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -453,6 +474,35 @@ export function PdfEditor() {
       pdfRef.current = null;
     };
   }, []);
+
+  /* load the locally-saved signature library and restore the active stamp */
+  useEffect(() => {
+    let cancelled = false;
+    void listStamps().then((list) => {
+      if (cancelled) return;
+      const sorted = [...list].sort((a, b) => b.createdAt - a.createdAt);
+      setStamps(sorted);
+      const saved = loadActiveStampId();
+      setActiveStampId(
+        saved && sorted.some((s) => s.id === saved)
+          ? saved
+          : sorted[0]?.id ?? null,
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /* remember which stamp is active so it survives a reload */
+  useEffect(() => {
+    if (!activeStampId) return;
+    try {
+      localStorage.setItem(ACTIVE_STAMP_KEY, activeStampId);
+    } catch {
+      /* ignore quota errors */
+    }
+  }, [activeStampId]);
 
   /* fit the page to the desk: pick the width that keeps the whole sheet
    * visible (honoring both available width and height), then keep it in sync
@@ -686,16 +736,16 @@ export function PdfEditor() {
   };
 
   const addSignatureStamp = (x: number, y: number) => {
-    if (!meta || !signature) return;
+    if (!meta || !activeStamp) return;
     const w = Math.min(320, meta.cssW * 0.42);
-    const h = Math.round(w / signature.aspect);
+    const h = Math.round(w / activeStamp.aspect);
     const stamp: SignatureStamp = {
       id: uid("sig"),
       x: clamp(x - w / 2, 0, meta.cssW - w),
       y: clamp(y - h / 2, 0, meta.cssH - h),
       w,
       h,
-      dataUrl: signature.dataUrl,
+      dataUrl: activeStamp.dataUrl,
     };
     setItemsByPage((prev) => {
       const page = prev[pageIndex] ?? emptyPageItems();
@@ -852,8 +902,93 @@ export function PdfEditor() {
   };
 
   const handleSigConfirm = (sig: Signature) => {
-    setSignature(sig);
-    setMode("signature");
+    const drawnCount = stamps.filter((s) => s.kind === "drawn").length;
+    const stamp: StampRecord = {
+      id: uid("stamp"),
+      kind: "drawn",
+      name: `Signature ${drawnCount + 1}`,
+      dataUrl: sig.dataUrl,
+      aspect: sig.aspect,
+      createdAt: Date.now(),
+    };
+    void (async () => {
+      try {
+        await putStamp(stamp);
+        setStamps((prev) => [stamp, ...prev]);
+        setActiveStampId(stamp.id);
+        setMode("signature");
+        toast.success("Signature saved to your stamp library");
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : "Failed to save signature",
+        );
+      }
+    })();
+  };
+
+  const handleUploadPng = async (file: File) => {
+    if (file.size > 6 * 1024 * 1024) {
+      toast.error("Image is too large — keep it under 6 MB");
+      return;
+    }
+    try {
+      const looksLikePng =
+        file.type === "image/png" || file.name.toLowerCase().endsWith(".png");
+      if (!looksLikePng || !(await isPngFile(file))) {
+        toast.error("Please choose a PNG image");
+        return;
+      }
+      const { dataUrl, aspect } = await readImageFile(file);
+      const stamp: StampRecord = {
+        id: uid("stamp"),
+        kind: "uploaded",
+        name: file.name.replace(/\.png$/i, "") || "Uploaded image",
+        dataUrl,
+        aspect,
+        createdAt: Date.now(),
+      };
+      await putStamp(stamp);
+      setStamps((prev) => [stamp, ...prev]);
+      setActiveStampId(stamp.id);
+      setMode("signature");
+      toast.success("Image saved to your stamp library");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not read this image",
+      );
+    }
+  };
+
+  const handleDeleteStamp = async (stamp: StampRecord) => {
+    try {
+      await deleteStamp(stamp.id);
+      const next = stamps.filter((s) => s.id !== stamp.id);
+      setStamps(next);
+      setActiveStampId((cur) =>
+        cur === stamp.id ? next[0]?.id ?? null : cur,
+      );
+      toast.success("Stamp deleted");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to delete stamp",
+      );
+    }
+  };
+
+  const handleRenameStamp = async (stamp: StampRecord, name: string) => {
+    const next = name.trim();
+    if (!next || next === stamp.name) return;
+    try {
+      await putStamp({ ...stamp, name: next });
+      setStamps((prev) =>
+        prev.map((s) => (s.id === stamp.id ? { ...s, name: next } : s)),
+      );
+      toast.success("Stamp renamed");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to rename stamp",
+      );
+    }
   };
 
   /* ------------------------------ render ------------------------------ */
@@ -947,7 +1082,7 @@ export function PdfEditor() {
             <button
               type="button"
               onClick={() =>
-                signature ? setMode("signature") : setSigOpen(true)
+                activeStamp ? setMode("signature") : setSigOpen(true)
               }
               className={cn(
                 "flex items-center gap-1.5 px-3 py-1.5 text-sm transition-colors",
@@ -960,33 +1095,40 @@ export function PdfEditor() {
             </button>
           </div>
 
-          <div className="flex items-center overflow-hidden rounded-md border border-border">
-            <button
-              type="button"
-              className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
-              onClick={() => setZoom((z) => Math.max(25, z - 10))}
-              aria-label="Zoom out"
-              title="Zoom out (⌘/Ctrl −)"
-            >
-              <ZoomOut className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              className="w-11 py-1 text-center font-mono text-xs text-muted-foreground transition hover:text-foreground"
-              onClick={() => setZoom(100)}
-              title="Reset zoom (⌘/Ctrl 0)"
-            >
-              {zoom === 100 ? "Fit" : `${zoom}%`}
-            </button>
-            <button
-              type="button"
-              className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
-              onClick={() => setZoom((z) => Math.min(400, z + 10))}
-              aria-label="Zoom in"
-              title="Zoom in (⌘/Ctrl =)"
-            >
-              <ZoomIn className="size-3.5" />
-            </button>
+          <div className="relative">
+            <div className="flex items-center overflow-hidden rounded-md border border-border">
+              <button
+                type="button"
+                className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                onClick={() => setZoom((z) => Math.max(25, z - 10))}
+                aria-label="Zoom out"
+                title="Zoom out (⌘/Ctrl −)"
+              >
+                <ZoomOut className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                className="w-11 py-1 text-center font-mono text-xs text-muted-foreground transition hover:text-foreground"
+                onClick={() => setZoom(100)}
+                title="Reset zoom (⌘/Ctrl 0)"
+              >
+                {zoom === 100 ? "Fit" : `${zoom}%`}
+              </button>
+              <button
+                type="button"
+                className="flex size-7 items-center justify-center text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                onClick={() => setZoom((z) => Math.min(400, z + 10))}
+                aria-label="Zoom in"
+                title="Zoom in (⌘/Ctrl =)"
+              >
+                <ZoomIn className="size-3.5" />
+              </button>
+            </div>
+            {zoom > 100 && (
+              <span className="pointer-events-none absolute right-0 top-full z-20 mt-2 flex items-center gap-1 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 py-1.5 text-[10px] font-medium tracking-wide text-foreground shadow-card">
+                <Info className="size-3" /> Hold <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px]">Space</kbd> to pan
+              </span>
+            )}
           </div>
 
           {mode === "text" && (
@@ -1013,21 +1155,18 @@ export function PdfEditor() {
             </div>
           )}
 
-          {signature && (
-            <button
-              type="button"
-              onClick={() => setSigOpen(true)}
-              className="group flex items-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 transition hover:border-accent/40"
-              title="Redraw signature"
-            >
-              <img
-                src={signature.dataUrl}
-                alt="current signature"
-                className="h-7 max-w-20 object-contain"
-              />
-              <PenLine className="size-3.5 text-muted-foreground group-hover:text-foreground" />
-            </button>
-          )}
+          <StampPicker
+            stamps={stamps}
+            activeId={activeStampId}
+            onSelect={(stamp) => {
+              setActiveStampId(stamp.id);
+              setMode("signature");
+            }}
+            onDraw={() => setSigOpen(true)}
+            onUpload={(file) => void handleUploadPng(file)}
+            onDelete={(stamp) => void handleDeleteStamp(stamp)}
+            onRename={(stamp, name) => void handleRenameStamp(stamp, name)}
+          />
         </div>
       </div>
 
