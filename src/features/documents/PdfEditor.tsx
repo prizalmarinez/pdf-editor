@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import {
   ArrowLeft,
   Download,
+  Info,
   Minus,
   PenLine,
   Plus,
@@ -305,15 +306,29 @@ function SignatureItem({
       />
       {selected && (
         <>
-          <button
-            type="button"
-            onClick={onDelete}
+          <div
+            className="absolute -top-8 right-0 flex items-center gap-0.5 rounded-md border border-border bg-surface p-0.5 shadow-card"
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute -top-8 right-0 flex size-6 items-center justify-center rounded-md border border-border bg-surface text-destructive shadow-card transition hover:bg-destructive/15"
-            aria-label="Delete signature"
           >
-            <Trash2 className="size-3" />
-          </button>
+            <button
+              type="button"
+              className="group/hint relative flex size-6 items-center justify-center rounded text-muted-foreground transition hover:bg-muted hover:text-foreground"
+              aria-label="Resize hint"
+            >
+              <Info className="size-3" />
+              <span className="pointer-events-none absolute right-0 bottom-full z-20 mb-2 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 py-1.5 text-[10px] font-medium tracking-wide text-foreground shadow-card">
+                Hold Shift + drag corner to keep ratio
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={onDelete}
+              className="flex size-6 items-center justify-center rounded text-destructive transition hover:bg-destructive/15"
+              aria-label="Delete signature"
+            >
+              <Trash2 className="size-3" />
+            </button>
+          </div>
           <div
             className="absolute -bottom-2 -right-2 size-4 cursor-nwse-resize rounded-sm border border-accent-foreground bg-accent shadow"
             title="Shift + drag to keep the aspect ratio"
