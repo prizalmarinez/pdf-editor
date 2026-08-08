@@ -1,0 +1,223 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@property --border-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@layer base {
+  :root,
+  .dark {
+    --background: 240 5% 7%; /* #0B0B0C warm-black */
+    --surface: 264 6% 9%; /* #151418 */
+    --surface-muted: 264 7% 12%; /* #1C1B21 */
+    --card: 264 6% 9%;
+    --card-foreground: 48 33% 89%;
+    --popover: 264 7% 9%;
+    --popover-foreground: 48 33% 89%;
+    --foreground: 48 33% 92%; /* #F0EAD6 paper */
+    --muted: 264 7% 14%;
+    --muted-foreground: 252 5% 58%; /* #8A8893 */
+    --border: 264 7% 18%; /* #2A2830 */
+    --input: 264 7% 18%;
+    --ring: 73 92% 73%;
+    --accent: 73 92% 73%; /* #C9F542 electric lime */
+    --accent-foreground: 240 5% 7%;
+    --accent-muted: 73 40% 28%;
+    --positive: 142 56% 64%; /* income */
+    --negative: 6 86% 70%; /* expense */
+    --warning: 43 82% 58%; /* alarm amber */
+    --primary: 48 33% 92%;
+    --primary-foreground: 240 5% 7%;
+    --secondary: 264 7% 14%;
+    --secondary-foreground: 48 33% 92%;
+    --destructive: 6 86% 60%;
+    --destructive-foreground: 48 33% 92%;
+    --radius-sm: 0.5rem;
+    --radius-md: 0.625rem;
+    --radius-lg: 0.875rem;
+    --radius-xl: 1.125rem;
+    --radius-2xl: 1.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+  html {
+    -webkit-tap-highlight-color: transparent;
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "ss01", "cv01", "tnum";
+    background-image:
+      radial-gradient(
+        1100px 600px at 100% -10%,
+        hsl(var(--accent) / 0.05),
+        transparent 60%
+      ),
+      radial-gradient(
+        900px 500px at -10% 110%,
+        hsl(var(--accent) / 0.03),
+        transparent 60%
+      );
+    background-attachment: fixed;
+  }
+  ::selection {
+    background: hsl(var(--accent) / 0.85);
+    color: hsl(var(--accent-foreground));
+  }
+
+  /* Numerics: tabular by default on the .num class */
+  .num {
+    font-family: "Geist Mono", ui-monospace, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  /* film-grain texture for the dark editorial vibe */
+  .grain::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0.045;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+  }
+}
+
+@layer components {
+  .card-surface {
+    @apply rounded-xl border border-border bg-surface/80 backdrop-blur-sm;
+  }
+  /* "snake" border for in-progress todo cards: a bright accent segment
+     travels around the border ring, with a short trailing fade. */
+  .card-in-progress {
+    position: relative;
+  }
+  .card-in-progress::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    background: conic-gradient(
+      from var(--border-angle),
+      transparent 0deg,
+      hsl(var(--accent)) 22deg,
+      hsl(var(--accent) / 0.3) 40deg,
+      transparent 58deg
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    animation: border-spin 2s linear infinite;
+  }
+  @keyframes border-spin {
+    to {
+      --border-angle: 360deg;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .card-in-progress::after {
+      animation: none;
+    }
+  }
+  .hairline {
+    @apply border-b border-border;
+  }
+  .btn-ghost-row {
+    @apply rounded-md px-2 py-1.5 text-sm text-muted-foreground transition hover:bg-muted hover:text-foreground;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@layer utilities {
+  .animate-rise {
+    animation: rise 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .animate-rise {
+      animation: none;
+    }
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .mask-b-fade {
+    -webkit-mask-image: linear-gradient(to bottom, black 85%, transparent 100%);
+    mask-image: linear-gradient(to bottom, black 85%, transparent 100%);
+  }
+  /* Drafting-desk dot grid behind the editor's page */
+  .desk-dots {
+    background-image: radial-gradient(
+      hsl(var(--border) / 0.7) 1px,
+      transparent 1px
+    );
+    background-size: 24px 24px;
+  }
+  /* Subtle print-grain on the manila "paper" cards / tray */
+  .paper-grain {
+    position: relative;
+  }
+  .paper-grain::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.05;
+    mix-blend-mode: multiply;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+  }
+  /* Printer crop-marks: an L-bracket for each page corner */
+  .crop-mark {
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    pointer-events: none;
+  }
+  .crop-mark.tl {
+    border-left: 2px solid hsl(var(--accent) / 0.75);
+    border-top: 2px solid hsl(var(--accent) / 0.75);
+    top: -20px;
+    left: -20px;
+  }
+  .crop-mark.tr {
+    border-right: 2px solid hsl(var(--accent) / 0.75);
+    border-top: 2px solid hsl(var(--accent) / 0.75);
+    top: -20px;
+    right: -20px;
+  }
+  .crop-mark.bl {
+    border-left: 2px solid hsl(var(--accent) / 0.75);
+    border-bottom: 2px solid hsl(var(--accent) / 0.75);
+    bottom: -20px;
+    left: -20px;
+  }
+  .crop-mark.br {
+    border-right: 2px solid hsl(var(--accent) / 0.75);
+    border-bottom: 2px solid hsl(var(--accent) / 0.75);
+    bottom: -20px;
+    right: -20px;
+  }
+}
