@@ -50,6 +50,11 @@
     -webkit-tap-highlight-color: transparent;
     color-scheme: dark;
   }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
   body {
     @apply bg-background text-foreground antialiased;
     font-feature-settings: "ss01", "cv01", "tnum";
